@@ -1,0 +1,30 @@
+# Xcode
+DerivedData/
+build/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+
+# Build output
+*.ipa
+*.app/
+Payload/
+
+# macOS
+.DS_Store
+*.swp
+.AppleDouble
+.LSOverride
+
+# Swift / tooling
+.swiftpm/
+.build/
+Pods/
+
+# Local config (keep secrets out of git)
+*.local.xcconfig
+local-secrets.*
