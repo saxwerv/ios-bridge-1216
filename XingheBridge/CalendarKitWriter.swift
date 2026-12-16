@@ -345,6 +345,58 @@ final class CalendarKitWriter: ObservableObject {
         return CalendarReadResult(ok: true, message: "读取到 \(items.count) 条日程", events: items)
     }
 
+    /// 供「iPhone → 华为 自动同步」使用的静态读取：用调用方传入的 store，
+    /// 读取 [now-before, now+after] 窗口内全部日程，不改动单例的 @Published 状态。
+    /// 逻辑与 readEvents 保持一致（字段、重复规则、提醒换算）。
+    nonisolated static func readItemsForPush(
+        store: EKEventStore,
+        before: TimeInterval,
+        after: TimeInterval
+    ) -> CalendarReadResult {
+        let state = CalendarKitWriter.resolveAuthState()
+        guard state == .authorized else {
+            return CalendarReadResult(
+                ok: false,
+                message: "无日历完全访问权限，跳过自动同步",
+                events: []
+            )
+        }
+        let now = Date()
+        let from = now.addingTimeInterval(-before)
+        let to = now.addingTimeInterval(after)
+        let predicate = store.predicateForEvents(withStart: from, end: to, calendars: nil)
+        let raw = store.events(matching: predicate)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        var items: [CalendarReadItem] = []
+        for ev in raw {
+            let startDate = ev.startDate ?? from
+            let endDate = ev.endDate ?? startDate
+            var reminderMinutes = 0
+            if let offset = ev.alarms?.first?.relativeOffset, offset < 0 {
+                reminderMinutes = Int(-offset / 60.0)
+            }
+            let recurrence = CalendarKitWriter.recurrenceCode(
+                frequency: ev.recurrenceRules?.first?.frequency,
+                interval: ev.recurrenceRules?.first?.interval ?? 1
+            )
+            items.append(CalendarReadItem(
+                uid: ev.eventIdentifier ?? "",
+                title: ev.title ?? "(无标题)",
+                start: iso.string(from: startDate),
+                end: iso.string(from: endDate),
+                location: ev.location ?? "",
+                notes: ev.notes ?? "",
+                calendar: ev.calendar?.title ?? "",
+                reminderMinutes: reminderMinutes,
+                recurrence: recurrence
+            ))
+        }
+        items.sort { $0.start < $1.start }
+        return CalendarReadResult(ok: true, message: "读取到 \(items.count) 条日程", events: items)
+    }
+
     /// EKRecurrenceFrequency + interval 反推成华为端约定的英文枚举。
     nonisolated private static func recurrenceCode(frequency: EKRecurrenceFrequency?,
                                                    interval: Int) -> String {

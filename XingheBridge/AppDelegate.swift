@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         UNUserNotificationCenter.current().delegate = NotificationCoordinator.shared
         let bluetooth = XingheBLE.shared
         ModuleManager.shared.prepareForLaunch()
+        // iPhone → 华为 日历自动同步：安装变更监听（有权限时才实际推送）。
+        CalendarChangePusher.shared.start()
         bluetooth.onInvite = { sequence, receivedAt in
             let state = Stage0Diagnostics.applicationState()
             Task { @MainActor in
@@ -44,6 +46,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 Task.detached(priority: .userInitiated) {
                     await CalendarBridgeServer.shared.heartbeatRecover()
                 }
+            }
+            // 日历自动同步：BLE 心跳在线时补推上次失败的变更。
+            Task { @MainActor in
+                CalendarChangePusher.shared.heartbeatRetry()
             }
             Task { @MainActor in
                 ModuleManager.shared.handleBLEHeartbeat()

@@ -807,6 +807,11 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
         let defaults = ContinuityShared.sharedDefaults ?? UserDefaults.standard
         defaults.set(baseURL, forKey: ContinuitySettingsKey.directBaseURL)
         defaults.set(token, forKey: ContinuitySettingsKey.directToken)
+        // 日历自动同步入站端口（华为 18086）；缺省回落到默认值。
+        let advertisedCalendarPort = dictionary["calendarPort"] as? Int
+        let calendarPort = advertisedCalendarPort ?? CalendarChangePusher.defaultPort
+        defaults.set(calendarPort > 0 ? calendarPort : CalendarChangePusher.defaultPort,
+                     forKey: ContinuitySettingsKey.calendarPushPort)
         HuaweiMountManager.shared.updateEndpoint(
             host: ip,
             filesPort: filesPort,

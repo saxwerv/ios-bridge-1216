@@ -60,6 +60,7 @@
 		AA0000000000000000000113 /* CalendarKitWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000112 /* CalendarKitWriter.swift */; };
 		AA0000000000000000000115 /* CalendarBridgeServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000114 /* CalendarBridgeServer.swift */; };
 		AA0000000000000000000117 /* CalendarBridgeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000116 /* CalendarBridgeView.swift */; };
+		AA0000000000000000000191 /* CalendarChangePusher.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000190 /* CalendarChangePusher.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -146,6 +147,7 @@
 		AA0000000000000000000112 /* CalendarKitWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarKitWriter.swift; sourceTree = "<group>"; };
 		AA0000000000000000000114 /* CalendarBridgeServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarBridgeServer.swift; sourceTree = "<group>"; };
 		AA0000000000000000000116 /* CalendarBridgeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarBridgeView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000190 /* CalendarChangePusher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarChangePusher.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -230,6 +232,7 @@
 				AA0000000000000000000112 /* CalendarKitWriter.swift */,
 				AA0000000000000000000114 /* CalendarBridgeServer.swift */,
 				AA0000000000000000000116 /* CalendarBridgeView.swift */,
+				AA0000000000000000000190 /* CalendarChangePusher.swift */,
 				AA0000000000000000000018 /* Info.plist */,
 				AA0000000000000000000019 /* Assets.xcassets */,
 			);
@@ -432,6 +435,7 @@
 				AA0000000000000000000113 /* CalendarKitWriter.swift in Sources */,
 				AA0000000000000000000115 /* CalendarBridgeServer.swift in Sources */,
 				AA0000000000000000000117 /* CalendarBridgeView.swift in Sources */,
+				AA0000000000000000000191 /* CalendarChangePusher.swift in Sources */,
 				AA00000000000000000000B0 /* ContinuityRecord.swift in Sources */,
 				AA00000000000000000000B1 /* ContinuityLinkParser.swift in Sources */,
 				AA00000000000000000000B2 /* ContinuityTitleScraper.swift in Sources */,
