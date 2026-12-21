@@ -5,8 +5,11 @@ enum ContinuitySettingsKey {
     static let relayToken = "relayToken"
     static let directBaseURL = "directBaseURL"
     static let directToken = "directToken"
+    static let agentPort = "huaweiAgentPort"
     /// 华为侧「iPhone 日历变更自动同步」入站端口（CalendarInboundServer）。
     static let calendarPushPort = "calendarPushPort"
+    /// 华为侧「跨OS剪贴板回传」入站端口（默认 18088）。
+    static let crossClipboardPort = "crossClipboardPort"
     static let deviceId = "deviceId"
     static let targetDeviceId = "continuityTargetDeviceId"
 }

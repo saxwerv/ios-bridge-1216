@@ -5,6 +5,7 @@ import os
 /// 星河桥的功能模块。蓝牙保活不属于这里：它是所有模块的前置底座。
 enum FeatureModule: String, CaseIterable, Identifiable, Hashable {
     case clipboard
+    case crossClipboard
     case continuity
     case files
     case gallery
@@ -12,11 +13,18 @@ enum FeatureModule: String, CaseIterable, Identifiable, Hashable {
     case calendar
     case agent
 
+    static let advancedCases: [FeatureModule] = [.gallery]
+
+    static var primaryCases: [FeatureModule] {
+        FeatureModule.allCases.filter { !advancedCases.contains($0) }
+    }
+
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .clipboard: return "剪贴板同步"
+        case .crossClipboard: return "跨OS剪贴板"
         case .continuity: return "跨设备接续"
         case .files: return "分布式文管"
         case .gallery: return "分布式图库"
@@ -29,6 +37,7 @@ enum FeatureModule: String, CaseIterable, Identifiable, Hashable {
     var subtitle: String {
         switch self {
         case .clipboard: return "iPhone 复制，华为直接粘贴"
+        case .crossClipboard: return "华为主动拉取 iPhone 剪贴板"
         case .continuity: return "分享一次，华为接着打开"
         case .files: return "浏览、预览、上传与下载"
         case .gallery: return "在华为浏览 iPhone 相册"
@@ -41,6 +50,7 @@ enum FeatureModule: String, CaseIterable, Identifiable, Hashable {
     var systemImage: String {
         switch self {
         case .clipboard: return "doc.on.clipboard"
+        case .crossClipboard: return "arrow.left.arrow.right"
         case .continuity: return "arrow.triangle.branch"
         case .files: return "folder.badge.gearshape"
         case .gallery: return "photo.on.rectangle.angled"
@@ -54,6 +64,7 @@ enum FeatureModule: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .continuity: return "18081"
         case .clipboard: return "18082"
+        case .crossClipboard: return nil
         case .files: return "18083"
         case .gallery: return "18080"
         case .huaweiGallery: return "18080"
@@ -181,6 +192,13 @@ final class ModuleManager: ObservableObject {
         activeFeature == .clipboard && isPreciselyRunning(.clipboard)
     }
 
+    var crossClipboardFeatureActive: Bool {
+        activeFeature == .crossClipboard
+            && state.isRunning
+            && CrossClipboardFeatureFlag.isEnabled
+            && ContinuityConfig.load().isDirectConfigured
+    }
+
     func isPreciselyRunning(_ feature: FeatureModule) -> Bool {
         switch feature {
         case .continuity:
@@ -194,6 +212,8 @@ final class ModuleManager: ObservableObject {
                 && ContinuityConfig.load().isDirectConfigured
                 && ClipboardSync.shared.running
                 && ClipboardSync.shared.enabled
+        case .crossClipboard:
+            return crossClipboardFeatureActive
         case .files:
             return FileBridgeServer.shared.isListening(scope: .files)
         case .gallery:
@@ -225,6 +245,9 @@ final class ModuleManager: ObservableObject {
         endpointProbeTask?.cancel()
         ContinuityFeatureFlag.setEnabled(false)
         AgentFeatureFlag.setEnabled(false)
+        CrossClipboardFeatureFlag.setEnabled(false)
+        CrossClipboardBridge.shared.clearPending()
+        CrossClipboardBridge.shared.refresh()
         ClipboardSync.shared.stop()
         FileBridgeServer.shared.stop()
         GalleryServer.shared.stop()
@@ -280,6 +303,7 @@ final class ModuleManager: ObservableObject {
             if feature != .agent,
                feature != .continuity,
                feature != .clipboard,
+               feature != .crossClipboard,
                !isPreciselyRunning(feature) {
                 throw ModuleError.serviceUnavailable(
                     listeningMismatchMessage(for: feature)
@@ -356,6 +380,9 @@ final class ModuleManager: ObservableObject {
         ContinuityDelivery.shared.retryPendingInBackground()
         if activeFeature == .clipboard, ClipboardSync.shared.running {
             ClipboardSync.shared.pollFromBLEKeepalive()
+        }
+        if activeFeature == .crossClipboard {
+            CrossClipboardBridge.shared.refresh()
         }
         guard let active = activeFeature, active != .continuity else { return }
         // 日程（18084）的后台恢复由 AppDelegate.onHeartbeat 在 bleQueue 上直接
@@ -439,6 +466,22 @@ final class ModuleManager: ObservableObject {
                 state = .running
                 lastError = ""
                 return
+            case .crossClipboard:
+                let config = ContinuityConfig.load()
+                guard config.isDirectConfigured else {
+                    throw ModuleError.serviceUnavailable(
+                        "跨OS剪贴板启动失败：尚未收到华为端点或 Token 为空"
+                    )
+                }
+                guard generation == operationGeneration,
+                      activeFeature == .crossClipboard else {
+                    return
+                }
+                CrossClipboardFeatureFlag.setEnabled(true)
+                CrossClipboardBridge.shared.refresh()
+                state = .running
+                lastError = ""
+                return
             case .continuity:
                 let config = ContinuityConfig.load()
                 guard config.isDirectConfigured else {
@@ -519,6 +562,16 @@ final class ModuleManager: ObservableObject {
             ClipboardSync.shared.enabled = true
             ClipboardSync.shared.start()
 
+        case .crossClipboard:
+            let config = ContinuityConfig.load()
+            guard config.isDirectConfigured else {
+                throw ModuleError.serviceUnavailable(
+                    "跨OS剪贴板启动失败：尚未收到华为端点或 Token 为空"
+                )
+            }
+            CrossClipboardFeatureFlag.setEnabled(true)
+            CrossClipboardBridge.shared.refresh()
+
         case .continuity:
             let config = ContinuityConfig.load()
             guard config.isDirectConfigured else {
@@ -582,11 +635,8 @@ final class ModuleManager: ObservableObject {
             }
 
         case .agent:
-            guard AppSettings.shared.isConfigured else {
-                throw ModuleError.notConfigured(
-                    "请先在“设备与连接”里配置 relay 地址和 Token。"
-                )
-            }
+            // Siri commands go directly to the Huawei endpoint advertised over
+            // BLE. Relay is not a prerequisite for this feature.
             AgentFeatureFlag.setEnabled(true)
         }
     }
@@ -598,6 +648,10 @@ final class ModuleManager: ObservableObject {
         switch feature {
         case .clipboard:
             ClipboardSync.shared.stop()
+
+        case .crossClipboard:
+            CrossClipboardFeatureFlag.setEnabled(false)
+            CrossClipboardBridge.shared.clearPending()
 
         case .continuity:
             continuityProbeAt = nil
