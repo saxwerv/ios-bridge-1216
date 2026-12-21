@@ -4,6 +4,108 @@ import Foundation
 import UIKit
 import os
 
+/// 记录由华为反向同步写入剪贴板产生的 changeCount，
+/// 避免 ClipboardSync 把它误当成用户复制并回推华为 18082。
+final class HuaweiPasteboardWriteGuard: @unchecked Sendable {
+    static let shared = HuaweiPasteboardWriteGuard()
+    private let lock = NSLock()
+    private var changeCount: Int = -1
+    private var expiresAt: TimeInterval = 0
+
+    private init() {}
+
+    func record(changeCount: Int, ttl: TimeInterval = 8) {
+        lock.lock()
+        self.changeCount = changeCount
+        self.expiresAt = Date().timeIntervalSince1970 + ttl
+        lock.unlock()
+    }
+
+    func shouldIgnore(changeCount: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard changeCount >= 0, changeCount == self.changeCount,
+              Date().timeIntervalSince1970 < self.expiresAt else {
+            return false
+        }
+        return true
+    }
+}
+
+/// 华为复制后通过 BLE 0x12 唤醒；在后台从华为 18090 拉取正文并写入 iPhone 剪贴板。
+final class HuaweiClipboardInbound: @unchecked Sendable {
+    static let shared = HuaweiClipboardInbound()
+    private let port: Int = 18090
+    private let logger = Logger(
+        subsystem: "com.example.xinghebridge",
+        category: "HuaweiClipboard"
+    )
+    private let session: URLSession
+
+    private init() {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 3
+        configuration.timeoutIntervalForResource = 5
+        configuration.waitsForConnectivity = false
+        session = URLSession(configuration: configuration)
+    }
+
+    /// 由 CoreBluetooth 回调线程直接调用，不依赖 MainActor。
+    func handle(nonce: UInt32, receivedAt: Date) {
+        let defaults = ContinuityShared.sharedDefaults ?? UserDefaults.standard
+        let base = (defaults.string(
+            forKey: ContinuitySettingsKey.directBaseURL
+        ) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = (defaults.string(
+            forKey: ContinuitySettingsKey.directToken
+        ) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host = URLComponents(string: base)?.host, !host.isEmpty,
+              !token.isEmpty else {
+            logger.notice("huawei clipboard update ignored: endpoint not configured")
+            return
+        }
+        let urlString =
+            "http://\(host):\(port)/v1/clipboard/to-iphone/latest?t=\(token)"
+        guard let url = URL(string: urlString) else { return }
+        let startedAt = Date()
+        session.dataTask(with: URLRequest(url: url)) { [weak self] data, response, error in
+            guard let self else { return }
+            if let error {
+                self.logger.notice(
+                    "huawei clipboard fetch failed: \(error.localizedDescription, privacy: .public)"
+                )
+                return
+            }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let data,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (object["ok"] as? Bool) == true,
+                  (object["state"] as? String) == "ready",
+                  let text = object["text"] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.logger.notice("huawei clipboard fetch empty or invalid")
+                return
+            }
+            let pasteboard = UIPasteboard.general
+            if pasteboard.string == text {
+                self.logger.notice("huawei clipboard already current")
+                return
+            }
+            pasteboard.string = text
+            HuaweiPasteboardWriteGuard.shared.record(
+                changeCount: pasteboard.changeCount
+            )
+            let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            self.logger.notice(
+                "huawei clipboard applied nonce=\(nonce) chars=\(text.count) latency_ms=\(elapsedMs)"
+            )
+            Stage0Diagnostics.log(
+                "huawei_clipboard_applied nonce=\(nonce) chars=\(text.count) latency_ms=\(elapsedMs)"
+            )
+        }.resume()
+    }
+}
+
 struct ClipboardPublishPayload: Codable {
     let eventId: String
     let sourceDeviceId: String
@@ -244,6 +346,13 @@ final class ClipboardSync: ObservableObject {
             logger.notice("clipboard changed notification ignored: stale count")
             return
         }
+        if HuaweiPasteboardWriteGuard.shared.shouldIgnore(changeCount: changeCount) {
+            lastChangeCount = changeCount
+            logger.notice(
+                "clipboard changed notification ignored: written from Huawei"
+            )
+            return
+        }
         readCurrentClipboard(changeCount: changeCount, reason: "剪贴板通知")
     }
 
@@ -352,6 +461,11 @@ final class ClipboardSync: ObservableObject {
         guard started, enabled else { return }
         let changeCount = pasteboard.changeCount
         guard changeCount != lastChangeCount else { return }
+        if HuaweiPasteboardWriteGuard.shared.shouldIgnore(changeCount: changeCount) {
+            lastChangeCount = changeCount
+            logger.notice("clipboard poll ignored: written from Huawei")
+            return
+        }
         readCurrentClipboard(changeCount: changeCount, reason: "BLE 心跳")
     }
 

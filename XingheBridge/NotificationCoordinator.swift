@@ -185,11 +185,59 @@ final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificat
 
     /// BLE 回调发生在 CoreBluetooth 的后台队列。这个入口不能依赖主线程，
     /// 否则 App 在后台时 Task { @MainActor } 可能一直不执行，通知永远不会投递。
+    nonisolated private static func crossClipboardNotificationContent(
+        nonce: UInt32,
+        receivedAt: Date
+    ) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = "跨OS剪贴板拉取"
+        content.body = "华为请求拉取当前剪贴板（#\(nonce)）"
+        content.sound = .default
+        content.threadIdentifier = "xhbr-cross-clipboard-pull"
+        content.interruptionLevel = .active
+        content.userInfo = [
+            "xhbr.crossClipboard": true,
+            "syncNonce": Int(nonce),
+            "receivedAtMs": Stage0Diagnostics.unixMilliseconds(receivedAt)
+        ]
+        return content
+    }
+
+    /// 由 CoreBluetooth 回调直接调用；不创建 Task，也不等待主线程。
+    nonisolated static func postCrossClipboardNotificationNow(
+        nonce: UInt32,
+        receivedAt: Date,
+        appState: String
+    ) {
+        let content = crossClipboardNotificationContent(
+            nonce: nonce,
+            receivedAt: receivedAt
+        )
+        let request = UNNotificationRequest(
+            identifier: "xhbr-cross-clipboard-\(nonce)-\(Stage0Diagnostics.unixMilliseconds(receivedAt))",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                backgroundNotificationLogger.error(
+                    "[XHBR] cross_clipboard_notification_failed nonce=\(nonce) error=\(error.localizedDescription, privacy: .public)"
+                )
+            } else {
+                let elapsedMs = Int(Date().timeIntervalSince(receivedAt) * 1000)
+                backgroundNotificationLogger.notice(
+                    "[XHBR] cross_clipboard_notification_added nonce=\(nonce) latency_ms=\(elapsedMs) app_state=\(appState, privacy: .public)"
+                )
+            }
+        }
+    }
+
     nonisolated static func postBackgroundNotification(
         nonce: UInt32,
         clipboardSync: Bool,
         receivedAt: Date,
-        appState: String
+        appState: String,
+        crossClipboard: Bool = false
     ) async {
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
@@ -200,6 +248,30 @@ final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificat
             backgroundNotificationLogger.error(
                 "[XHBR] background_notification_blocked nonce=\(nonce) auth=\(settings.authorizationStatus.rawValue) app_state=\(appState, privacy: .public)"
             )
+            return
+        }
+
+        if crossClipboard {
+            let content = crossClipboardNotificationContent(
+                nonce: nonce,
+                receivedAt: receivedAt
+            )
+            let request = UNNotificationRequest(
+                identifier: "xhbr-cross-clipboard-\(nonce)-\(Stage0Diagnostics.unixMilliseconds(receivedAt))",
+                content: content,
+                trigger: nil
+            )
+            do {
+                try await center.add(request)
+                let elapsedMs = Int(Date().timeIntervalSince(receivedAt) * 1000)
+                backgroundNotificationLogger.notice(
+                    "[XHBR] background_notification_added nonce=\(nonce) clipboard=\(clipboardSync) cross_clipboard=true latency_ms=\(elapsedMs) app_state=\(appState, privacy: .public)"
+                )
+            } catch {
+                backgroundNotificationLogger.error(
+                    "[XHBR] background_notification_failed nonce=\(nonce) error=\(error.localizedDescription, privacy: .public)"
+                )
+            }
             return
         }
 
@@ -236,7 +308,7 @@ final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificat
             try await center.add(request)
             let elapsedMs = Int(Date().timeIntervalSince(receivedAt) * 1000)
             backgroundNotificationLogger.notice(
-                "[XHBR] background_notification_added nonce=\(nonce) clipboard=\(clipboardSync) latency_ms=\(elapsedMs) app_state=\(appState, privacy: .public)"
+                "[XHBR] background_notification_added nonce=\(nonce) clipboard=\(clipboardSync) cross_clipboard=false latency_ms=\(elapsedMs) app_state=\(appState, privacy: .public)"
             )
         } catch {
             backgroundNotificationLogger.error(

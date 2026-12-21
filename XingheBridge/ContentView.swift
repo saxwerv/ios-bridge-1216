@@ -188,6 +188,7 @@ struct ContentView: View {
         }
         .task {
             await notifications.refreshAuthorization()
+            await startReceivingIfNeeded()
         }
         .sheet(isPresented: $showSettings) {
             settingsSheet
@@ -593,7 +594,7 @@ struct ContentView: View {
                 }
 
                 Section {
-                    ForEach(FeatureModule.allCases) { feature in
+                    ForEach(FeatureModule.primaryCases) { feature in
                         NavigationLink {
                             FeatureDetailView(feature: feature)
                         } label: {
@@ -638,6 +639,13 @@ struct ContentView: View {
                 }
 
                 Section("高级") {
+                    ForEach(FeatureModule.advancedCases) { feature in
+                        NavigationLink {
+                            FeatureDetailView(feature: feature)
+                        } label: {
+                            FeatureRow(feature: feature)
+                        }
+                    }
                     NavigationLink {
                         Stage0InfoView()
                     } label: {
@@ -730,7 +738,11 @@ struct ContentView: View {
                 .font(.caption2)
                 .foregroundStyle(Color.secondary)
 
-            sectionTitle("Relay 配置（备用）", subtitle: "电脑与 iPhone 需在同一局域网")
+            sectionTitle("Relay 配置（备用）", subtitle: "Siri 指令走 18087 直连，不再依赖 Relay")
+
+            Text("Siri 指令优先使用 BLE 端点里的华为 IP + 18087；这里的 Relay 只保留给跨网络接续、分享等旧链路。")
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
 
             fieldLabel("Relay 地址")
             TextField("http://192.168.1.100:8788", text: $settings.relayBaseURL)

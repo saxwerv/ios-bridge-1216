@@ -75,10 +75,12 @@ final class FolderStore: ObservableObject {
 
     @Published private(set) var roots: [FileRoot] = []
     @Published private(set) var fileCounts: [String: Int] = [:]
+    @Published private(set) var primaryRootID: String = "shared"
 
     private let lock = NSLock()
     private let defaultsKey = "xinghebridge.fileRoots.v1"
     private let countsKey = "xinghebridge.fileRootCounts.v1"
+    private let primaryKey = "xinghebridge.fileRoots.primary.v1"
     private let defaults = UserDefaults.standard
 
     private init() {
@@ -136,15 +138,21 @@ final class FolderStore: ObservableObject {
             if merged.hint == nil || merged.hint == "unknown" { merged.hint = hint }
             next[index] = merged
             roots = next
+            primaryRootID = merged.id
+            let primary = primaryRootID
             lock.unlock()
             persist(next)
+            persistPrimary(primary)
             return merged
         } else {
             next.append(root)
         }
         roots = next
+        primaryRootID = root.id
+        let primary = primaryRootID
         lock.unlock()
         persist(next)
+        persistPrimary(primary)
         return root
     }
 
@@ -155,9 +163,14 @@ final class FolderStore: ObservableObject {
         let nextCounts = fileCounts.filter { $0.key != id }
         roots = next
         fileCounts = nextCounts
+        if primaryRootID == id || !next.contains(where: { $0.id == primaryRootID }) {
+            primaryRootID = next.last(where: { !$0.builtin })?.id ?? "shared"
+        }
+        let primary = primaryRootID
         lock.unlock()
         persist(next)
         persistFileCounts(nextCounts)
+        persistPrimary(primary)
     }
 
     func setReadOnly(id: String, readOnly: Bool) {
@@ -171,6 +184,18 @@ final class FolderStore: ObservableObject {
         roots = next
         lock.unlock()
         persist(next)
+    }
+
+    func setPrimaryRoot(id: String) {
+        lock.lock()
+        guard roots.contains(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
+        primaryRootID = id
+        let primary = primaryRootID
+        lock.unlock()
+        persistPrimary(primary)
     }
 
     /// 轻量探活：只验证 bookmark 还能解析、目录还在、还能读。
@@ -240,15 +265,25 @@ final class FolderStore: ObservableObject {
         return count
     }
 
-    /// Keep authorization order stable, but let the first non-empty root lead.
-    /// Huawei selects the first non-built-in root, so an empty inbox must not
-    /// hide File Provider Storage or Documents.
+    func primaryRootId() -> String {
+        lock.lock()
+        let value = primaryRootID
+        lock.unlock()
+        return value
+    }
+
+    /// 用户最后添加（或手动指定）的共享文件夹排第一，其余保持稳定顺序。
+    /// 华为端会优先使用这里下发的主目录，避免同名/历史目录被默认选中。
     func orderedRoots() -> [FileRoot] {
         lock.lock()
         let snapshot = roots
         let counts = fileCounts
+        let primary = primaryRootID
         lock.unlock()
         return snapshot.enumerated().sorted { left, right in
+            if left.element.id == primary || right.element.id == primary {
+                return left.element.id == primary && right.element.id != primary
+            }
             let leftCount = counts[left.element.id] ?? 0
             let rightCount = counts[right.element.id] ?? 0
             let leftGroup: Int
@@ -330,8 +365,17 @@ final class FolderStore: ObservableObject {
             let authorized = Set(loaded.map(\.id))
             fileCounts = decoded.filter { authorized.contains($0.key) }
         }
+        let storedPrimary = defaults.string(forKey: primaryKey) ?? ""
+        if loaded.contains(where: { $0.id == storedPrimary }) {
+            primaryRootID = storedPrimary
+        } else {
+            // Array order is authorization order; without an explicit selection
+            // treat the last user-authorized folder as the one to open first.
+            primaryRootID = loaded.last(where: { !$0.builtin })?.id ?? "shared"
+        }
         persist(loaded)
         persistFileCounts(fileCounts)
+        persistPrimary(primaryRootID)
     }
 
     private func persist(_ next: [FileRoot]) {
@@ -344,6 +388,10 @@ final class FolderStore: ObservableObject {
         if let data = try? JSONEncoder().encode(next) {
             defaults.set(data, forKey: countsKey)
         }
+    }
+
+    private func persistPrimary(_ id: String) {
+        defaults.set(id, forKey: primaryKey)
     }
 
     private func storeRefreshedBookmark(id: String, url: URL) {
@@ -764,7 +812,7 @@ final class FileBridgeServer: ObservableObject {
                     if let namePointer = entry.ifa_name {
                         name = String(cString: namePointer)
                     }
-                    if !ip.isEmpty, ip != "127.0.0.1", !ip.hasPrefix("169.254.") {
+                    if !ip.isEmpty, Self.isUsableLANAddress(ip) {
                         let candidate = FileBridgeNetworkAddress(
                             interface: name,
                             address: ip
@@ -779,8 +827,9 @@ final class FileBridgeServer: ObservableObject {
             }
             cursor = entry.ifa_next
         }
-        // Hotspot uses a bridge address (often 172.20.10.1); same-Wi-Fi uses en0.
-        // Cellular and virtual interfaces are not advertised.
+        // Prefer the actual iPhone hotspot bridge (172.20.10.x), then Wi-Fi en0.
+        // Other bridge/en interfaces are only fallbacks. Cellular, VPN, CGNAT
+        // and test/benchmark ranges are never advertised as LAN endpoints.
         return (bridges + wifi).sorted { left, right in
             let leftRank = Self.networkRank(left)
             let rightRank = Self.networkRank(right)
@@ -798,9 +847,36 @@ final class FileBridgeServer: ObservableObject {
            candidate.address.hasPrefix("172.20.10.") {
             return 0
         }
-        if candidate.interface.hasPrefix("bridge") { return 1 }
-        if candidate.interface == "en0" { return 2 }
+        if candidate.interface == "en0" { return 1 }
+        if candidate.interface.hasPrefix("bridge") { return 2 }
         return 3
+    }
+
+    private static func isUsableLANAddress(_ address: String) -> Bool {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        var octets: [Int] = []
+        for part in parts {
+            guard let value = Int(part), (0...255).contains(value) else {
+                return false
+            }
+            octets.append(value)
+        }
+        if octets[0] == 0 || octets[0] == 127 || octets[0] >= 224 {
+            return false
+        }
+        if octets[0] == 169 && octets[1] == 254 {
+            return false
+        }
+        // CGNAT/Tailscale-style addresses are not reachable on the local Wi-Fi.
+        if octets[0] == 100 && (64...127).contains(octets[1]) {
+            return false
+        }
+        // Common proxy/TUN benchmark range (for example Clash fake-ip).
+        if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+            return false
+        }
+        return true
     }
 
     // MARK: 连接
@@ -1087,13 +1163,15 @@ final class FileBridgeServer: ObservableObject {
     }
 
     private func handlePing(_ connection: NWConnection) async -> Int {
-        await sendJSON(connection, code: 200, object: [
+        let primaryRoot = store.primaryRootId()
+        return await sendJSON(connection, code: 200, object: [
             "ok": true,
             "app": "xinghebridge",
             "version": 1,
             "mode": "iphone",
             "name": "iPhone · 星河桥",
-            "roots": store.orderedRoots().map(rootJSON),
+            "primaryRoot": primaryRoot,
+            "roots": store.orderedRoots().map { rootJSON($0, primaryRoot: primaryRoot) },
             "capabilities": [
                 "read": true,
                 "write": true,
@@ -1302,9 +1380,11 @@ final class FileBridgeServer: ObservableObject {
     }
 
     private func handleRoots(_ connection: NWConnection) async -> Int {
-        await sendJSON(connection, code: 200, object: [
+        let primaryRoot = store.primaryRootId()
+        return await sendJSON(connection, code: 200, object: [
             "ok": true,
-            "roots": store.orderedRoots().map(rootJSON)
+            "primaryRoot": primaryRoot,
+            "roots": store.orderedRoots().map { rootJSON($0, primaryRoot: primaryRoot) }
         ])
     }
 
@@ -1329,7 +1409,11 @@ final class FileBridgeServer: ObservableObject {
         var entries: [[String: Any]] = []
         entries.reserveCapacity(children.count)
         for child in children {
-            entries.append(entryJSON(url: child, rootURL: resolved.url))
+            let childName = child.lastPathComponent
+            let childRelative = relative.isEmpty
+                ? childName
+                : relative + "/" + childName
+            entries.append(entryJSON(url: child, relative: childRelative))
         }
         entries.sort { left, right in
             let leftDir = (left["isDir"] as? Bool) ?? false
@@ -1343,6 +1427,9 @@ final class FileBridgeServer: ObservableObject {
         let start = min(offset, total)
         let end = min(total, start + limit)
         let page = start < end ? Array(entries[start..<end]) : []
+        logger.notice(
+            "[XHBR-FILES] list root=\(resolved.root.id, privacy: .public) path=\(relative, privacy: .public) entries=\(total, privacy: .public)"
+        )
         let token = directoryChangeToken(rootID: resolved.root.id, relative: relative, entries: entries)
         let changed = query["changeToken"] != token
         return await sendJSON(connection, code: 200, object: [
@@ -1550,7 +1637,7 @@ final class FileBridgeServer: ObservableObject {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return await sendJSON(connection, code: 200, object: [
             "ok": true,
-            "entry": entryJSON(url: url, rootURL: resolved.url)
+            "entry": entryJSON(url: url, relative: relative)
         ])
     }
 
@@ -1567,9 +1654,11 @@ final class FileBridgeServer: ObservableObject {
             throw BridgeError.conflict("target already exists")
         }
         try FileManager.default.moveItem(at: url, to: target)
+        let parentRelative = relative.split(separator: "/").dropLast().joined(separator: "/")
+        let targetRelative = parentRelative.isEmpty ? newName : parentRelative + "/" + newName
         return await sendJSON(connection, code: 200, object: [
             "ok": true,
-            "entry": entryJSON(url: target, rootURL: resolved.url)
+            "entry": entryJSON(url: target, relative: targetRelative)
         ])
     }
 
@@ -1580,16 +1669,19 @@ final class FileBridgeServer: ObservableObject {
         guard !sourceRelative.isEmpty else { throw BridgeError.badRequest("path required") }
         let toRootID = query["toRoot"] ?? sourceRoot.root.id
         let toPath = query["toPath"] ?? ""
-        let (targetRoot, _, requestedTarget) = try resolvePath([
+        let (targetRoot, targetRelative, requestedTarget) = try resolvePath([
             "root": toRootID,
             "path": toPath
         ], allowMissing: true)
         defer { targetRoot.close() }
         guard !targetRoot.root.readOnly else { throw BridgeError.readOnly() }
         var target = requestedTarget
+        var finalRelative = targetRelative
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            target = target.appendingPathComponent(sourceURL.lastPathComponent)
+            let name = sourceURL.lastPathComponent
+            target = target.appendingPathComponent(name)
+            finalRelative = finalRelative.isEmpty ? name : finalRelative + "/" + name
         }
         guard !FileManager.default.fileExists(atPath: target.path) else {
             throw BridgeError.conflict("target already exists")
@@ -1598,7 +1690,7 @@ final class FileBridgeServer: ObservableObject {
         try FileManager.default.moveItem(at: sourceURL, to: target)
         return await sendJSON(connection, code: 200, object: [
             "ok": true,
-            "entry": entryJSON(url: target, rootURL: targetRoot.url)
+            "entry": entryJSON(url: target, relative: finalRelative)
         ])
     }
 
@@ -1762,7 +1854,7 @@ final class FileBridgeServer: ObservableObject {
         !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
     }
 
-    private func entryJSON(url: URL, rootURL: URL) -> [String: Any] {
+    private func entryJSON(url: URL, relative: String) -> [String: Any] {
         let values = try? url.resourceValues(forKeys: [
             .isDirectoryKey, .fileSizeKey, .contentModificationDateKey,
             .contentTypeKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey
@@ -1770,16 +1862,6 @@ final class FileBridgeServer: ObservableObject {
         var directoryFlag: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &directoryFlag)
         let isDir = values?.isDirectory ?? (exists && directoryFlag.boolValue)
-        let rootPath = rootURL.standardizedFileURL.path
-        let path = url.standardizedFileURL.path
-        let relative: String
-        if path == rootPath {
-            relative = ""
-        } else if path.hasPrefix(rootPath + "/") {
-            relative = String(path.dropFirst(rootPath.count + 1))
-        } else {
-            relative = url.lastPathComponent
-        }
         let name = url.lastPathComponent
         let mtime = Int64((values?.contentModificationDate ?? Date.distantPast).timeIntervalSince1970 * 1000)
         let kind = isDir ? "dir" : kindFor(url: url, type: values?.contentType)
@@ -1866,18 +1948,35 @@ final class FileBridgeServer: ObservableObject {
         return state
     }
 
-    private func rootJSON(_ root: FileRoot) -> [String: Any] {
+    private func rootJSON(_ root: FileRoot, primaryRoot: String) -> [String: Any] {
         var object: [String: Any] = [
             "id": root.id,
             "name": root.name,
+            "label": rootLabel(root),
             "readOnly": root.readOnly,
             "builtin": root.builtin,
+            "primary": root.id == primaryRoot,
             "hint": root.hint ?? (root.builtin ? "builtin" : "unknown")
         ]
         if let count = store.fileCount(for: root.id) {
             object["fileCount"] = count
         }
         return object
+    }
+
+    private func rootLabel(_ root: FileRoot) -> String {
+        if root.builtin { return root.name }
+        let source: String
+        switch root.hint ?? "" {
+        case "icloud": source = "iCloud 云盘"
+        case "onmyiphone": source = "我的 iPhone"
+        case "thirdparty": source = "第三方 App"
+        default: source = "共享文件夹"
+        }
+        if root.name == source || root.name.hasPrefix(source + " · ") {
+            return root.name
+        }
+        return "\(source) · \(root.name)"
     }
 
     private func kindFor(url: URL, type: UTType?) -> String {

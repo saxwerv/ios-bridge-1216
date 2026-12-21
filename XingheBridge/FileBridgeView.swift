@@ -997,7 +997,7 @@ struct FileFolderManagerView: View {
             Text("添加共享文件夹")
         } footer: {
             Text(activeTip.isEmpty
-                 ? "授权的是“文件夹”，不是单个文件。选好后会写成 security-scoped bookmark，重启 App 后自动恢复；该文件夹内的文件华为都能浏览。"
+                 ? "授权的是“文件夹”，不是单个文件。选好后会写成 security-scoped bookmark，重启 App 后自动恢复；该文件夹及其所有子文件夹都能在华为侧继续展开浏览，最近添加的文件夹会作为华为默认打开。"
                  : activeTip)
         }
     }
@@ -1042,6 +1042,11 @@ struct FileFolderManagerView: View {
                                 .font(.caption)
                                 .foregroundStyle(Color(hex: 0x1F9D55))
                         }
+                        if store.primaryRootID == root.id {
+                            Text("· 华为默认打开")
+                                .font(.caption)
+                                .foregroundStyle(Color(hex: 0x2C6BFF))
+                        }
                     }
                 }
                 Spacer()
@@ -1063,6 +1068,19 @@ struct FileFolderManagerView: View {
             if !root.builtin {
                 HStack {
                     Spacer()
+                    if store.primaryRootID != root.id {
+                        Button {
+                            store.setPrimaryRoot(id: root.id)
+                            server.refreshRoots()
+                            activeTip = "已将“\(root.name)”设为华为默认打开的文件夹。"
+                        } label: {
+                            Label("设为华为默认", systemImage: "pin")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Color(hex: 0x2C6BFF))
+                        .controlSize(.small)
+                    }
                     Button(role: .destructive) {
                         requestRevocation(root)
                     } label: {
@@ -1203,7 +1221,7 @@ struct FileFolderManagerView: View {
                 errorMessage = lastError.localizedDescription
                 showError = true
             } else if added > 0 {
-                activeTip = "已加入 \(added) 个目录，已记住，下次不用再选。"
+                activeTip = "已加入 \(added) 个目录并设为华为默认打开，已记住，下次不用再选。"
             }
         } catch {
             errorMessage = error.localizedDescription

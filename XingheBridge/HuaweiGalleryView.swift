@@ -41,11 +41,32 @@ struct HuaweiGalleryView: View {
                 .textSelection(.enabled)
 
             if server.running {
-                if server.metadataShare != nil {
-                    Button("关闭完整元数据共享") { server.setMetadataSharing(false) }
-                } else if server.localScan != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("元数据访问")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    if server.metadataShare != nil {
+                        Button("关闭完整元数据共享") {
+                            server.setMetadataSharing(false)
+                        }
+                        .buttonStyle(.bordered)
+                        Text("已开启，30 分钟内有效。二维码会自动带上元数据密钥，请让华为重新扫码。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("允许访问所有元数据") {
+                            server.setMetadataSharing(true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Text("开启后，扫码者可读取已授权图库的拍摄位置、相册、识别文字、分类和文件特征；30 分钟后自动关闭。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if server.localScan != nil {
                     Button("取消统计") { server.cancelLocalScan() }
-                } else {
+                } else if server.metadataShare == nil {
                     Button("统计本机全部元数据") { server.countMetadata() }
                 }
                 if !server.metadataStatus.isEmpty {

@@ -75,15 +75,21 @@ struct FeatureQRCard: View {
     let deviceId: String
     var compact: Bool = false
 
+    @ObservedObject private var huaweiGallery = HuaweiGalleryServer.shared
     @State private var copied = false
 
     private var url: String {
-        XingheConnectQR.url(
+        let base = XingheConnectQR.url(
             feature: feature,
             ip: ip,
             token: token,
             deviceId: deviceId
         )
+        if feature == .huaweiGallery,
+           let share = huaweiGallery.metadataShare {
+            return base + "&mk=" + share.qrKey
+        }
+        return base
     }
 
     var body: some View {
@@ -155,6 +161,10 @@ struct ConnectHuaweiView: View {
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var notifications: NotificationCoordinator
     @ObservedObject private var bluetooth = XingheBLE.shared
+    @ObservedObject private var gallery = GalleryServer.shared
+    @ObservedObject private var huaweiGallery = HuaweiGalleryServer.shared
+    @ObservedObject private var fileServer = FileBridgeServer.shared
+    @ObservedObject private var calendar = CalendarBridgeServer.shared
     @Environment(\.dismiss) private var dismiss
 
     private var connected: Bool {
@@ -180,7 +190,8 @@ struct ConnectHuaweiView: View {
                 introCard
                 statusCard
                 stepsCard
-                qrCards
+                featureLinks
+                currentQRCard
                 directCard
             }
             .padding(.horizontal, 20)
@@ -291,7 +302,7 @@ struct ConnectHuaweiView: View {
             step(1, "iPhone 打开星河桥", "允许蓝牙和通知。星河桥会自动广播 XHBR，不需要先点“我要发送”。")
             step(2, "华为打开 BLELive", "允许蓝牙。BLELive 会扫描并连接最近的星河桥。")
             step(3, "需要时再连蓝牙", "剪贴板、接续和 Siri 要等待“蓝牙已连接”；华为图库只需要同一 Wi-Fi/热点，不要求先连蓝牙。")
-            step(4, "按功能扫码", "图库/华为图库 18080、文管 18083、日程 18084 由 iPhone 监听并生成二维码；接续 18081、剪贴板 18082 由华为监听，走 BLE 自动端点。")
+            step(4, "进入功能页扫码", "先在图库/华为图库/文管/日程页开启对应功能，再扫该页的二维码。图库与华为图库共用 18080，只能开一个；接续 18081、剪贴板 18082 由华为监听，走 BLE 自动端点。")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(18)
@@ -318,26 +329,80 @@ struct ConnectHuaweiView: View {
         }
     }
 
-    private var qrCards: some View {
+    private var featureLinks: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("图库 / 华为图库 / 文管 / 日程二维码")
+            Text("按功能连接")
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(XHPalette.text)
-            Text("图库与华为图库共用 18080，一次只能开启一个；华为图库是纯局域网 HTTP，不依赖蓝牙。文管 18083、日程 18084 也由 iPhone 监听。")
+            Text("二维码已经放到对应功能页。先进入功能并开启，再扫该页的二维码。图库与华为图库共用 18080，一次只能开启一个。")
                 .font(.system(size: 12))
                 .foregroundStyle(XHPalette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
 
             ForEach(XingheConnectFeature.displayed) { feature in
-                FeatureQRCard(
-                    feature: feature,
-                    ip: ip,
-                    token: token(for: feature),
-                    deviceId: settings.deviceId
-                )
+                NavigationLink {
+                    FeatureDetailView(feature: module(for: feature))
+                } label: {
+                    FeatureLinkRow(
+                        feature: feature,
+                        running: isRunning(feature)
+                    )
+                }
+                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .glassCard(radius: 20)
+    }
+
+    @ViewBuilder
+    private var currentQRCard: some View {
+        if let feature = runningFeature {
+            CurrentFeatureQRCard(
+                feature: feature,
+                ip: ip,
+                token: token(for: feature),
+                deviceId: settings.deviceId
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("当前没有运行中的局域网功能")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(XHPalette.text)
+                Text("先进入上面的功能页开启，再在功能页扫对应的二维码。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(XHPalette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+            .glassCard(radius: 20)
+        }
+    }
+
+    private var runningFeature: XingheConnectFeature? {
+        XingheConnectFeature.displayed.first { isRunning($0) }
+    }
+
+    private func isRunning(_ feature: XingheConnectFeature) -> Bool {
+        switch feature {
+        case .gallery: return gallery.running
+        case .huaweiGallery: return huaweiGallery.running
+        case .files: return fileServer.isListening(scope: .files)
+        case .calendar: return calendar.running
+        default: return false
+        }
+    }
+
+    private func module(for feature: XingheConnectFeature) -> FeatureModule {
+        switch feature {
+        case .gallery: return .gallery
+        case .huaweiGallery: return .huaweiGallery
+        case .files: return .files
+        case .calendar: return .calendar
+        default: return .gallery
+        }
     }
 
     private var directCard: some View {
@@ -378,12 +443,68 @@ struct ConnectHuaweiView: View {
 
     private func token(for feature: XingheConnectFeature) -> String {
         switch feature {
-        case .calendar:
-            return CalendarBridgeServer.shared.token
-        case .huaweiGallery:
-            return HuaweiGalleryServer.shared.token
-        case .continuity, .clipboard, .gallery, .files:
-            return FileBridgeServer.shared.token
+        case .gallery: return gallery.token
+        case .huaweiGallery: return huaweiGallery.token
+        case .files: return fileServer.token
+        case .calendar: return calendar.token
+        case .continuity, .clipboard: return FileBridgeServer.shared.token
         }
+    }
+}
+
+private struct FeatureLinkRow: View {
+    let feature: XingheConnectFeature
+    let running: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: feature.systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(XHPalette.primaryBlue)
+                .frame(width: 34, height: 34)
+                .background(XHPalette.primaryBlue.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(feature.title)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(XHPalette.text)
+                Text("端口 \(feature.port) · " + (running ? "运行中" : "未开启"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(XHPalette.secondaryText)
+            }
+
+            Spacer(minLength: 8)
+            Text(running ? "运行中" : "去开启")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(running ? Color.green : XHPalette.primaryBlue)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct CurrentFeatureQRCard: View {
+    let feature: XingheConnectFeature
+    let ip: String
+    let token: String
+    let deviceId: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("当前运行功能：\(feature.title)")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(XHPalette.text)
+            FeatureQRCard(
+                feature: feature,
+                ip: ip,
+                token: token,
+                deviceId: deviceId,
+                compact: true
+            )
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

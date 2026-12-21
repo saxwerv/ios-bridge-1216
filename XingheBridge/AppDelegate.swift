@@ -72,6 +72,34 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 )
             }
         }
+        bluetooth.onClipboardPullRequest = { nonce, receivedAt in
+            let state = Stage0Diagnostics.applicationState()
+            guard CrossClipboardFeatureFlag.isEnabled else {
+                Stage0Diagnostics.log(
+                    "cross_clipboard_pull ignored: feature off"
+                )
+                return
+            }
+            CrossClipboardPendingStore.record(
+                nonce: nonce,
+                now: receivedAt,
+                ttl: 15
+            )
+            NotificationCoordinator.postCrossClipboardNotificationNow(
+                nonce: nonce,
+                receivedAt: receivedAt,
+                appState: state
+            )
+            Task { @MainActor in
+                CrossClipboardBridge.shared.refresh()
+            }
+        }
+        bluetooth.onHuaweiClipboardUpdate = { nonce, receivedAt in
+            HuaweiClipboardInbound.shared.handle(
+                nonce: nonce,
+                receivedAt: receivedAt
+            )
+        }
         bluetooth.onHuaweiContentPush = { eventId, title, body, targetURL, deliveryId in
             let state = Stage0Diagnostics.applicationState()
             NotificationCoordinator.postContentNotificationNow(

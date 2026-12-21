@@ -23,6 +23,8 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     var onInvite: ((UInt32, Date) -> Void)?
     var onHeartbeat: (() -> Void)?
     var onClipboardSyncRequest: ((UInt32, Date) -> Void)?
+    var onClipboardPullRequest: ((UInt32, Date) -> Void)?
+    var onHuaweiClipboardUpdate: ((UInt32, Date) -> Void)?
     var onHuaweiContentPush: ((String, String, String, String, UInt32?) -> Void)?
     var onCalendarCommand: ((CalendarCommand) -> Void)?
 
@@ -33,12 +35,19 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     private let bleQueue = DispatchQueue(
         label: "com.example.xinghebridge.ble-peripheral"
     )
+    /// Serializes pairing/endpoint persistence so BLE callbacks never block
+    /// on UserDefaults I/O.
+    private let storeQueue = DispatchQueue(
+        label: "com.example.xinghebridge.ble-pairing-store",
+        qos: .utility
+    )
     private var manager: CBPeripheralManager?
     private var inviteCharacteristic: CBMutableCharacteristic?
     private var ownerCentral: CBCentral?
     private var ownerLeaseDeadline: Date?
     private var pairedHuaweiDeviceId: String?
     private var pairedHuaweiNameValue: String?
+    private var ownerNameValue: String = ""
     private let pairedHuaweiDeviceIdKey = "ble.pairedHuaweiDeviceId"
     private let pairedHuaweiNameKey = "ble.pairedHuaweiName"
     private var lastSequence: UInt32?
@@ -48,8 +57,12 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     private var pendingClipboardFrame: Data?
     private var pendingControlFrame: Data?
     private var pendingHeartbeatFrame: Data?
+    private var pendingPairResultFrame: Data?
+    private var pendingPairResultCentral: CBCentral?
     private var lastSyncRequestSequence: UInt32?
     private var lastSyncRequestTime: TimeInterval?
+    private var lastHuaweiClipboardNonce: UInt32?
+    private var lastHuaweiClipboardTime: TimeInterval?
     /// 最近一次心跳距今的秒数，用于判断链路是否还在保活
     @Published private(set) var heartbeatAge: Int = -1
 
@@ -86,14 +99,16 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
             }
             return
         }
-        started = true
+        onMain {
+            self.started = true
+            self.status = self.pairedHuaweiName.isEmpty
+                ? "正在启动蓝牙广播"
+                : "等待已配对的 \(self.pairedHuaweiName) 连接"
+        }
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         Stage0Diagnostics.log("idle_timer_disabled_for_ble")
-        status = pairedHuaweiName.isEmpty
-            ? "正在启动蓝牙广播"
-            : "等待已配对的 \(pairedHuaweiName) 连接"
         logger.notice("peripheral start requested")
         Stage0Diagnostics.log(
             "peripheral_start process=\(Stage0Diagnostics.processId) " +
@@ -108,7 +123,12 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
 
     func stop() {
         guard started else { return }
-        started = false
+        onMain {
+            self.started = false
+            self.connectedCount = 0
+            self.ready = false
+            self.status = "蓝牙已断开"
+        }
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -117,21 +137,24 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
         manager?.removeAllServices()
         manager = nil
         inviteCharacteristic = nil
+        pendingPairResultFrame = nil
+        pendingPairResultCentral = nil
         clearOwner(keepPairing: true, status: "蓝牙已断开")
-        connectedCount = 0
-        ready = false
-        status = "蓝牙已断开"
     }
 
     func clearPairing() {
-        pairedHuaweiDeviceId = nil
-        pairedHuaweiNameValue = nil
-        pairedHuaweiName = ""
-        hasStoredPairing = false
-        ownerName = ""
-        UserDefaults.standard.removeObject(forKey: pairedHuaweiDeviceIdKey)
-        UserDefaults.standard.removeObject(forKey: pairedHuaweiNameKey)
-        status = "已解除配对"
+        onMain {
+            self.pairedHuaweiName = ""
+            self.hasStoredPairing = false
+            self.ownerName = ""
+            self.status = "已解除配对"
+        }
+        bleQueue.async {
+            self.pairedHuaweiDeviceId = nil
+            self.pairedHuaweiNameValue = nil
+            self.ownerNameValue = ""
+            self.removeStoredPairing()
+        }
     }
 
     /// 用户点“我要发送”时的配对请求。
@@ -139,11 +162,11 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     /// 没有可靠的“下发”通道，所以这里只更新状态，不伪造发送成功。
     func sendInviteIfPossible() {
         guard started else {
-            status = "蓝牙未启动，请先开启蓝牙接收"
+            onMain { self.status = "蓝牙未启动，请先开启蓝牙接收" }
             logger.notice("invite request ignored: peripheral not started")
             return
         }
-        status = "已发出配对请求"
+        onMain { self.status = "已发出配对请求" }
         logger.notice("invite request prepared, connected=\(self.connectedCount)")
     }
 
@@ -361,7 +384,8 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
         guard ownerCentral?.identifier == central.identifier else { return }
         ownerLeaseDeadline = Date().addingTimeInterval(15)
         if let name, !name.isEmpty {
-            ownerName = name
+            ownerNameValue = name
+            onMain { self.ownerName = name }
         }
     }
 
@@ -379,12 +403,17 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
         }
         ownerCentral = central
         ownerLeaseDeadline = Date().addingTimeInterval(15)
+        let resolvedName: String
         if let name, !name.isEmpty {
-            ownerName = name
-        } else if ownerName.isEmpty {
-            ownerName = pairedHuaweiName
+            resolvedName = name
+        } else if !ownerNameValue.isEmpty {
+            resolvedName = ownerNameValue
+        } else {
+            resolvedName = pairedHuaweiNameValue ?? ""
         }
+        ownerNameValue = resolvedName
         onMain {
+            self.ownerName = resolvedName
             self.connectedCount = 1
             self.ready = true
             self.status = text
@@ -395,27 +424,29 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     private func clearOwner(keepPairing: Bool, status text: String) {
         ownerCentral = nil
         ownerLeaseDeadline = nil
-        ownerName = ""
+        ownerNameValue = ""
         onMain {
+            self.ownerName = ""
             self.connectedCount = 0
             self.ready = false
             self.status = text
         }
         if !keepPairing {
-            pairedHuaweiDeviceId = nil
-            pairedHuaweiNameValue = nil
-            pairedHuaweiName = ""
-            hasStoredPairing = false
-            UserDefaults.standard.removeObject(
-                forKey: pairedHuaweiDeviceIdKey
-            )
-            UserDefaults.standard.removeObject(forKey: pairedHuaweiNameKey)
+            onMain {
+                self.pairedHuaweiName = ""
+                self.hasStoredPairing = false
+            }
+            bleQueue.async {
+                self.pairedHuaweiDeviceId = nil
+                self.pairedHuaweiNameValue = nil
+                self.removeStoredPairing()
+            }
         }
     }
 
     private func expireOwnerIfNeeded() {
         guard let deadline = ownerLeaseDeadline, deadline <= Date() else { return }
-        let name = pairedHuaweiName
+        let name = pairedHuaweiNameValue ?? ""
         clearOwner(
             keepPairing: true,
             status: name.isEmpty
@@ -480,21 +511,17 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
             )
             return true
         }
+        var acceptedPairing: (deviceId: String, displayName: String)?
         if pairedHuaweiDeviceId == nil {
             pairedHuaweiDeviceId = deviceId
             pairedHuaweiNameValue = displayName
-            pairedHuaweiName = displayName
-            hasStoredPairing = true
-            UserDefaults.standard.set(deviceId, forKey: pairedHuaweiDeviceIdKey)
-            UserDefaults.standard.set(displayName, forKey: pairedHuaweiNameKey)
-        } else if pairedHuaweiName.isEmpty {
+            acceptedPairing = (deviceId: deviceId, displayName: displayName)
+        } else if (pairedHuaweiNameValue ?? "").isEmpty {
             // Older builds could clear the name but keep the id. Restore the
             // display name on the next successful pair so the UI stays
             // consistent and "解除配对" remains reachable.
             pairedHuaweiNameValue = displayName
-            pairedHuaweiName = displayName
-            hasStoredPairing = true
-            UserDefaults.standard.set(displayName, forKey: pairedHuaweiNameKey)
+            acceptedPairing = (deviceId: deviceId, displayName: displayName)
         }
         sendPairResult(
             ok: true,
@@ -502,7 +529,38 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
             peripheral: peripheral,
             reason: ""
         )
+        if let acceptedPairing {
+            publishAcceptedPairing(
+                deviceId: acceptedPairing.deviceId,
+                displayName: acceptedPairing.displayName
+            )
+        }
         return true
+    }
+
+    /// Persists the pairing off `bleQueue` and mirrors it to SwiftUI on main.
+    private func publishAcceptedPairing(deviceId: String, displayName: String) {
+        let deviceIdKey = pairedHuaweiDeviceIdKey
+        let nameKey = pairedHuaweiNameKey
+        storeQueue.async {
+            let defaults = UserDefaults.standard
+            defaults.set(deviceId, forKey: deviceIdKey)
+            defaults.set(displayName, forKey: nameKey)
+        }
+        onMain {
+            self.pairedHuaweiName = displayName
+            self.hasStoredPairing = true
+        }
+    }
+
+    private func removeStoredPairing() {
+        let deviceIdKey = pairedHuaweiDeviceIdKey
+        let nameKey = pairedHuaweiNameKey
+        storeQueue.async {
+            let defaults = UserDefaults.standard
+            defaults.removeObject(forKey: deviceIdKey)
+            defaults.removeObject(forKey: nameKey)
+        }
     }
 
     private func sendPairResult(
@@ -511,20 +569,52 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
         peripheral: CBPeripheralManager,
         reason: String
     ) {
-        guard let characteristic = inviteCharacteristic else { return }
+        guard let characteristic = inviteCharacteristic else {
+            logger.error(
+                "pair result skipped: characteristic missing ok=\(ok) reason=\(reason, privacy: .public)"
+            )
+            return
+        }
         // Keep this result inside the default 20-byte BLE notification
         // payload. The Huawei reads the full endpoint JSON separately after
         // the grant, so the result only needs the decision.
         var frame = Data([0x05, ok ? 0x01 : 0x00])
         frame.append(ok ? 0x00 : 0x02)
-        _ = peripheral.updateValue(
+        let sent = peripheral.updateValue(
             frame,
             for: characteristic,
             onSubscribedCentrals: [central]
         )
-        logger.notice(
-            "pair result sent ok=\(ok) reason=\(reason, privacy: .public) bytes=\(frame.count)"
-        )
+        if sent {
+            pendingPairResultFrame = nil
+            pendingPairResultCentral = nil
+            logger.notice(
+                "pair result sent ok=\(ok) reason=\(reason, privacy: .public) bytes=\(frame.count)"
+            )
+        } else {
+            pendingPairResultFrame = frame
+            pendingPairResultCentral = central
+            logger.notice(
+                "pair result queued ok=\(ok) reason=\(reason, privacy: .public) bytes=\(frame.count)"
+            )
+        }
+    }
+
+    private func flushPendingPairResult(_ peripheral: CBPeripheralManager) {
+        guard let frame = pendingPairResultFrame,
+              let central = pendingPairResultCentral,
+              let characteristic = inviteCharacteristic else {
+            return
+        }
+        if peripheral.updateValue(
+            frame,
+            for: characteristic,
+            onSubscribedCentrals: [central]
+        ) {
+            pendingPairResultFrame = nil
+            pendingPairResultCentral = nil
+            logger.notice("pending pair result flushed bytes=\(frame.count)")
+        }
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
@@ -654,9 +744,7 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
                         "duration=\(command.durationMinutes) " +
                         "alarm=\(command.alarmMinutesBefore)"
                     )
-                    DispatchQueue.main.async {
-                        self.status = "收到华为日程命令"
-                    }
+                    onMain { self.status = "收到华为日程命令" }
                     onCalendarCommand?(command)
                 } catch {
                     logger.notice(
@@ -687,6 +775,33 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
                     (UInt32(bytes[4]) << 24)
                 self.notifyHeartbeatAck(sequence: sequence)
                 onHeartbeat?()
+                continue
+            }
+
+            // 0x12：华为复制了新文本。只发一个 5 字节唤醒信号，
+            // 正文由星河桥后台从华为 18090 拉取后写入 UIPasteboard。
+            if bytes[0] == 0x12 {
+                let nonce = UInt32(bytes[1]) | (UInt32(bytes[2]) << 8) |
+                    (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 24)
+                let now = ProcessInfo.processInfo.systemUptime
+                if nonce == lastHuaweiClipboardNonce,
+                   let lastHuaweiClipboardTime,
+                   now - lastHuaweiClipboardTime < 1.5 {
+                    logger.notice(
+                        "huawei clipboard update ignored duplicate nonce=\(nonce)"
+                    )
+                    continue
+                }
+                lastHuaweiClipboardNonce = nonce
+                lastHuaweiClipboardTime = now
+                logger.notice("[XHBR] huawei clipboard update nonce=\(nonce)")
+                Stage0Diagnostics.log(
+                    "huawei_clipboard_update nonce=\(nonce) " +
+                    "received_at_ms=\(Stage0Diagnostics.unixMilliseconds(receivedAt)) " +
+                    "process=\(Stage0Diagnostics.processId) " +
+                    "app_state=\(Stage0Diagnostics.applicationState())"
+                )
+                onHuaweiClipboardUpdate?(nonce, receivedAt)
                 continue
             }
 
@@ -804,23 +919,49 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
         let advertisedFilesPort = dictionary["filesPort"] as? Int
         let filesPortCandidate = advertisedFilesPort ?? HuaweiMountManager.defaultFilesPort
         let filesPort = filesPortCandidate > 0 ? filesPortCandidate : HuaweiMountManager.defaultFilesPort
-        let defaults = ContinuityShared.sharedDefaults ?? UserDefaults.standard
-        defaults.set(baseURL, forKey: ContinuitySettingsKey.directBaseURL)
-        defaults.set(token, forKey: ContinuitySettingsKey.directToken)
+        let advertisedAgentPort = dictionary["agentPort"] as? Int
+        let agentPortCandidate = advertisedAgentPort ?? 18087
+        let agentPort = agentPortCandidate > 0 ? agentPortCandidate : 18087
         // 日历自动同步入站端口（华为 18086）；缺省回落到默认值。
         let advertisedCalendarPort = dictionary["calendarPort"] as? Int
         let calendarPort = advertisedCalendarPort ?? CalendarChangePusher.defaultPort
-        defaults.set(calendarPort > 0 ? calendarPort : CalendarChangePusher.defaultPort,
-                     forKey: ContinuitySettingsKey.calendarPushPort)
-        HuaweiMountManager.shared.updateEndpoint(
-            host: ip,
-            filesPort: filesPort,
-            token: token
-        )
-        if let deviceId = (dictionary["deviceId"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !deviceId.isEmpty {
-            defaults.set(deviceId, forKey: ContinuitySettingsKey.targetDeviceId)
+        let resolvedCalendarPort = calendarPort > 0
+            ? calendarPort
+            : CalendarChangePusher.defaultPort
+        // 跨OS剪贴板回传入站端口（华为 18088）；兼容 pullPort/crossClipboardPort。
+        let pullPortCandidates = [
+            dictionary["pullPort"] as? Int,
+            dictionary["crossClipboardPort"] as? Int,
+        ]
+        let pullPort = pullPortCandidates
+            .compactMap { $0 }
+            .first(where: { $0 > 0 }) ?? 18088
+        let trimmedDeviceId = (dictionary["deviceId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetDeviceId: String? = (trimmedDeviceId?.isEmpty ?? true)
+            ? nil
+            : trimmedDeviceId
+        storeQueue.async {
+            let defaults = ContinuityShared.sharedDefaults ?? UserDefaults.standard
+            defaults.set(baseURL, forKey: ContinuitySettingsKey.directBaseURL)
+            defaults.set(token, forKey: ContinuitySettingsKey.directToken)
+            defaults.set(agentPort, forKey: ContinuitySettingsKey.agentPort)
+            defaults.set(
+                resolvedCalendarPort,
+                forKey: ContinuitySettingsKey.calendarPushPort
+            )
+            defaults.set(pullPort, forKey: ContinuitySettingsKey.crossClipboardPort)
+            if let targetDeviceId {
+                defaults.set(
+                    targetDeviceId,
+                    forKey: ContinuitySettingsKey.targetDeviceId
+                )
+            }
+            HuaweiMountManager.shared.updateEndpoint(
+                host: ip,
+                filesPort: filesPort,
+                token: token
+            )
         }
         logger.notice(
             "huawei endpoint stored base=\(baseURL, privacy: .public) filesPort=\(filesPort, privacy: .public)"
@@ -892,6 +1033,7 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        flushPendingPairResult(peripheral)
         flushPendingClipboardFrame(peripheral)
     }
 
@@ -929,11 +1071,7 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     }
 
     private func setHeartbeatAge(_ value: Int) {
-        if Thread.isMainThread {
-            heartbeatAge = value
-        } else {
-            DispatchQueue.main.async { self.heartbeatAge = value }
-        }
+        onMain { self.heartbeatAge = value }
     }
 
     func peripheralManager(
@@ -943,6 +1081,7 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     ) {
         guard characteristic.uuid == inviteID else { return }
         expireOwnerIfNeeded()
+        flushPendingPairResult(peripheral)
         if let ownerCentral,
            ownerCentral.identifier != central.identifier {
             sendPairResult(
@@ -977,11 +1116,12 @@ final class XingheBLE: NSObject, ObservableObject, CBPeripheralManagerDelegate {
         // peripheral discoverable lets the existing pairing reconnect without
         // the user tapping "开始连接" again.
         logger.notice("owner central unsubscribed, keeping advertising for reconnect")
+        let name = pairedHuaweiNameValue ?? ""
         clearOwner(
             keepPairing: true,
-            status: pairedHuaweiName.isEmpty
+            status: name.isEmpty
                 ? "已就绪，等待华为连接"
-                : "等待已配对的 \(pairedHuaweiName) 连接"
+                : "等待已配对的 \(name) 连接"
         )
         startAdvertisingIfNeeded(peripheral)
     }
